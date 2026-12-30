@@ -1,20 +1,25 @@
-name: WhatIf Render Worker (20 Extra Parallel Free Runners)
+name: WhatIf Render Worker (20 Extra Parallel Free Runners — Zero Secrets)
 
 on:
+  schedule:
+    # Auto-checks main public repo every 15 minutes; exits in ~5s when idle
+    - cron: "*/15 * * * *"
   repository_dispatch:
     types: [render-batch]
   workflow_dispatch:
     inputs:
       main_repo:
         description: "Main public repo owning the checkpoint release"
-        required: true
+        required: false
         default: "ashrafnadim47-creator/whatif-studio-cloud"
       release_tag:
-        description: "Checkpoint release tag on main repo (e.g. ckpt-2026-12-30_ep05_...)"
-        required: true
+        description: "Optional checkpoint release tag (leave blank to auto-detect from main repo)"
+        required: false
+        default: ""
       chunks_json:
-        description: "JSON array of [{shard,start,end}] assigned to this worker"
-        required: true
+        description: "Optional JSON array of [{shard,start,end}]"
+        required: false
+        default: ""
       concurrency:
         description: "Remotion browser concurrency (2 safe, 3-4 faster on 4-vCPU)"
         required: false
@@ -42,34 +47,72 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
-      - name: Initialize worker release & filter missing chunks
+      - name: Auto-detect worker_plan.json from main public repo release (ZERO secrets)
         id: init
         env:
           GH_TOKEN: ${{ github.token }}
-          MAIN_REPO: ${{ github.event.client_payload.main_repo || github.event.inputs.main_repo }}
-          RELEASE_TAG: ${{ github.event.client_payload.release_tag || github.event.inputs.release_tag }}
+          MAIN_REPO: ${{ github.event.client_payload.main_repo || github.event.inputs.main_repo || 'ashrafnadim47-creator/whatif-studio-cloud' }}
+          RELEASE_TAG_IN: ${{ github.event.client_payload.release_tag || github.event.inputs.release_tag }}
           CHUNKS_RAW: ${{ github.event.inputs.chunks_json }}
           PAYLOAD_JSON: ${{ toJson(github.event.client_payload.chunks) }}
-          CONCURRENCY: ${{ github.event.client_payload.concurrency || github.event.inputs.concurrency || '2' }}
+          CONCURRENCY_IN: ${{ github.event.client_payload.concurrency || github.event.inputs.concurrency || '2' }}
         run: |
           set -euo pipefail
-          WORKER_TAG="w-${RELEASE_TAG}"
+          REL_TAG="$RELEASE_TAG_IN"
+          PLAN_FILE="/tmp/worker_plan.json"
+          rm -f "$PLAN_FILE"
+
+          if [ -z "$REL_TAG" ]; then
+            # Find newest active ckpt-* release on main public repo that contains worker_plan.json
+            curl -fsSL -H "User-Agent: whatif-worker" \
+              "https://api.github.com/repos/${MAIN_REPO}/releases?per_page=10" > /tmp/rels.json || echo "[]" > /tmp/rels.json
+            REL_TAG=$(node -e '
+              const fs = require("fs");
+              const rels = JSON.parse(fs.readFileSync("/tmp/rels.json", "utf8"));
+              const match = rels.find((r) => r.tag_name && r.tag_name.startsWith("ckpt-") && (r.assets || []).some((a) => a.name === "worker_plan.json"));
+              console.log(match ? match.tag_name : "");
+            ')
+          fi
+
+          if [ -z "$REL_TAG" ]; then
+            echo "No active worker_plan.json found on ${MAIN_REPO}. Exiting cleanly (idle)."
+            echo "has_work=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          echo "Detected active checkpoint release: ${REL_TAG}"
+          WORKER_TAG="w-${REL_TAG}"
+
+          # Ensure worker checkpoint release exists
           if ! gh release view "$WORKER_TAG" >/dev/null 2>&1; then
             gh release create "$WORKER_TAG" \
-              --title "Worker Checkpoint: ${RELEASE_TAG}" \
-              --notes "Auto-managed parallel worker shards for ${MAIN_REPO}/${RELEASE_TAG}" \
+              --title "Worker Checkpoint: ${REL_TAG}" \
+              --notes "Auto-managed parallel worker shards for ${MAIN_REPO}/${REL_TAG}" \
               --prerelease || true
           fi
 
           gh release view "$WORKER_TAG" --json assets --jq '.assets[].name' > /tmp/existing_worker.txt || true
 
-          node -e '
+          # Load assigned chunks from input/payload OR from public worker_plan.json
+          if [ -z "$CHUNKS_RAW" ] && { [ -z "$PAYLOAD_JSON" ] || [ "$PAYLOAD_JSON" = "null" ]; }; then
+            curl -fsSL "https://github.com/${MAIN_REPO}/releases/download/${REL_TAG}/worker_plan.json" -o "$PLAN_FILE" || true
+          fi
+
+          PLAN_FILE="$PLAN_FILE" CONCURRENCY_IN="$CONCURRENCY_IN" node -e '
             const fs = require("fs");
             const rawInput = (process.env.CHUNKS_RAW || "").trim();
             const rawPayload = (process.env.PAYLOAD_JSON || "").trim();
             let list = [];
-            if (rawInput) list = JSON.parse(rawInput);
-            else if (rawPayload && rawPayload !== "null") list = JSON.parse(rawPayload);
+            let conc = process.env.CONCURRENCY_IN || "2";
+            if (rawInput) {
+              list = JSON.parse(rawInput);
+            } else if (rawPayload && rawPayload !== "null") {
+              list = JSON.parse(rawPayload);
+            } else if (fs.existsSync(process.env.PLAN_FILE)) {
+              const plan = JSON.parse(fs.readFileSync(process.env.PLAN_FILE, "utf8"));
+              list = Array.isArray(plan) ? plan : (plan.chunks || []);
+              if (plan && plan.concurrency) conc = String(plan.concurrency);
+            }
             const existing = new Set(
               fs.readFileSync("/tmp/existing_worker.txt", "utf8")
                 .split(/\r?\n/)
@@ -77,16 +120,16 @@ jobs:
                 .filter(Boolean)
             );
             const todo = list.filter((x) => !existing.has(`shard_${x.shard}.mp4`));
-            console.log(`Assigned=${list.length}, AlreadyDone=${list.length - todo.length}, Todo=${todo.length}`);
+            console.log(`Assigned=${list.length}, AlreadyDone=${list.length - todo.length}, Todo=${todo.length}, Concurrency=${conc}`);
             const out = process.env.GITHUB_OUTPUT;
             fs.appendFileSync(out, `has_work=${todo.length > 0 ? "true" : "false"}\n`);
+            fs.appendFileSync(out, `concurrency=${conc}\n`);
             fs.appendFileSync(out, `matrix=${JSON.stringify(todo)}\n`);
           '
 
           echo "main_repo=${MAIN_REPO}" >> "$GITHUB_OUTPUT"
-          echo "release_tag=${RELEASE_TAG}" >> "$GITHUB_OUTPUT"
+          echo "release_tag=${REL_TAG}" >> "$GITHUB_OUTPUT"
           echo "worker_tag=${WORKER_TAG}" >> "$GITHUB_OUTPUT"
-          echo "concurrency=${CONCURRENCY}" >> "$GITHUB_OUTPUT"
 
   render:
     needs: prepare-worker
