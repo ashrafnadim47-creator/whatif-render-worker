@@ -1,0 +1,149 @@
+name: WhatIf Render Worker (20 Extra Parallel Free Runners)
+
+on:
+  repository_dispatch:
+    types: [render-batch]
+  workflow_dispatch:
+    inputs:
+      main_repo:
+        description: "Main public repo owning the checkpoint release"
+        required: true
+        default: "ashrafnadim47-creator/whatif-studio-cloud"
+      release_tag:
+        description: "Checkpoint release tag on main repo (e.g. ckpt-2026-12-30_ep05_...)"
+        required: true
+      chunks_json:
+        description: "JSON array of [{shard,start,end}] assigned to this worker"
+        required: true
+      concurrency:
+        description: "Remotion browser concurrency (2 safe, 3-4 faster on 4-vCPU)"
+        required: false
+        default: "2"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: whatif-worker-render
+  cancel-in-progress: false
+
+jobs:
+  prepare-worker:
+    runs-on: ubuntu-latest
+    outputs:
+      main_repo: ${{ steps.init.outputs.main_repo }}
+      release_tag: ${{ steps.init.outputs.release_tag }}
+      worker_tag: ${{ steps.init.outputs.worker_tag }}
+      concurrency: ${{ steps.init.outputs.concurrency }}
+      matrix: ${{ steps.init.outputs.matrix }}
+      has_work: ${{ steps.init.outputs.has_work }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Initialize worker release & filter missing chunks
+        id: init
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MAIN_REPO: ${{ github.event.client_payload.main_repo || github.event.inputs.main_repo }}
+          RELEASE_TAG: ${{ github.event.client_payload.release_tag || github.event.inputs.release_tag }}
+          CHUNKS_RAW: ${{ github.event.inputs.chunks_json }}
+          PAYLOAD_JSON: ${{ toJson(github.event.client_payload.chunks) }}
+          CONCURRENCY: ${{ github.event.client_payload.concurrency || github.event.inputs.concurrency || '2' }}
+        run: |
+          set -euo pipefail
+          WORKER_TAG="w-${RELEASE_TAG}"
+          if ! gh release view "$WORKER_TAG" >/dev/null 2>&1; then
+            gh release create "$WORKER_TAG" \
+              --title "Worker Checkpoint: ${RELEASE_TAG}" \
+              --notes "Auto-managed parallel worker shards for ${MAIN_REPO}/${RELEASE_TAG}" \
+              --prerelease || true
+          fi
+
+          gh release view "$WORKER_TAG" --json assets --jq '.assets[].name' > /tmp/existing_worker.txt || true
+
+          node -e '
+            const fs = require("fs");
+            const rawInput = (process.env.CHUNKS_RAW || "").trim();
+            const rawPayload = (process.env.PAYLOAD_JSON || "").trim();
+            let list = [];
+            if (rawInput) list = JSON.parse(rawInput);
+            else if (rawPayload && rawPayload !== "null") list = JSON.parse(rawPayload);
+            const existing = new Set(
+              fs.readFileSync("/tmp/existing_worker.txt", "utf8")
+                .split(/\r?\n/)
+                .map((s) => s.trim())
+                .filter(Boolean)
+            );
+            const todo = list.filter((x) => !existing.has(`shard_${x.shard}.mp4`));
+            console.log(`Assigned=${list.length}, AlreadyDone=${list.length - todo.length}, Todo=${todo.length}`);
+            const out = process.env.GITHUB_OUTPUT;
+            fs.appendFileSync(out, `has_work=${todo.length > 0 ? "true" : "false"}\n`);
+            fs.appendFileSync(out, `matrix=${JSON.stringify(todo)}\n`);
+          '
+
+          echo "main_repo=${MAIN_REPO}" >> "$GITHUB_OUTPUT"
+          echo "release_tag=${RELEASE_TAG}" >> "$GITHUB_OUTPUT"
+          echo "worker_tag=${WORKER_TAG}" >> "$GITHUB_OUTPUT"
+          echo "concurrency=${CONCURRENCY}" >> "$GITHUB_OUTPUT"
+
+  render:
+    needs: prepare-worker
+    if: needs.prepare-worker.outputs.has_work == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJson(needs.prepare-worker.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: "engine_ultimate/package-lock.json"
+      - name: Download ep_bundle.tar.gz from main public repo release
+        env:
+          MAIN_REPO: ${{ needs.prepare-worker.outputs.main_repo }}
+          RELEASE_TAG: ${{ needs.prepare-worker.outputs.release_tag }}
+        run: |
+          set -euo pipefail
+          URL="https://github.com/${MAIN_REPO}/releases/download/${RELEASE_TAG}/ep_bundle.tar.gz"
+          curl -fL "$URL" -o /tmp/ep_bundle.tar.gz
+          tar -xzf /tmp/ep_bundle.tar.gz -C .
+      - name: Install engine_ultimate deps & Remotion browser
+        working-directory: engine_ultimate
+        run: |
+          npm ci
+          npx remotion browser ensure
+      - name: Render chunk ${{ matrix.shard }} (frames ${{ matrix.start }}-${{ matrix.end }})
+        working-directory: engine_ultimate
+        env:
+          CONC: ${{ needs.prepare-worker.outputs.concurrency }}
+        run: |
+          mkdir -p out/shards
+          npx remotion render src/index.ts Film "out/shards/shard_${{ matrix.shard }}.mp4" \
+            --frames="${{ matrix.start }}-${{ matrix.end }}" \
+            --scale=0.5 \
+            --crf=18 \
+            --gl=swangle \
+            --concurrency="$CONC" \
+            --muted
+      - name: Upload chunk ${{ matrix.shard }} to worker public release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          WORKER_TAG: ${{ needs.prepare-worker.outputs.worker_tag }}
+          SHARD: ${{ matrix.shard }}
+        run: |
+          FILE="engine_ultimate/out/shards/shard_${SHARD}.mp4"
+          test -s "$FILE"
+          for attempt in 1 2 3 4 5; do
+            if gh release upload "$WORKER_TAG" "$FILE" --clobber; then
+              echo "Saved shard_${SHARD}.mp4 to worker release $WORKER_TAG"
+              exit 0
+            fi
+            sleep $((attempt * 4))
+          done
+          exit 1
